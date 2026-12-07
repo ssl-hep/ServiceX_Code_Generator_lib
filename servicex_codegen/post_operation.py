@@ -32,15 +32,66 @@ import json
 # modification, are permitted provided that the following conditions are met:
 #
 import os
+import re
+import shutil
+import uuid
 
 import zipfile
 from tempfile import TemporaryDirectory
+from typing import Optional
 
 from flask import Response, request, current_app
 from flask_restful import Resource
 from requests_toolbelt import MultipartEncoder
 
 from servicex_codegen.code_generator import CodeGenerator, GeneratedFileResult
+
+# The request id names a directory under the generated-code root, so it may hold
+# nothing that could leave it.
+REQUEST_ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]+$")
+
+
+def write_generated_code(root: str, request_id: str,
+                         generated_code_result: GeneratedFileResult,
+                         zip_data: bytes) -> str:
+    """Write the request's code to the shared volume, as
+
+        <root>/<request_id>/generated/       the files, flat, as in the zip
+        <root>/<request_id>/generated.zip    the zip
+
+    It is written to a temporary directory first and renamed into place, so a
+    reader never sees half of it. A directory already there (the request was
+    posted again) is replaced.
+
+    Returns the request's directory.
+    """
+    if not REQUEST_ID_PATTERN.match(request_id):
+        raise ValueError(f"Invalid request_id: {request_id!r}")
+
+    final_dir = os.path.join(root, request_id)
+    tmp_dir = os.path.join(root, f"{request_id}.tmp-{uuid.uuid4()}")
+    code_dir = os.path.join(tmp_dir, "generated")
+    try:
+        os.makedirs(code_dir)
+        for dir_path, _, files in os.walk(generated_code_result.output_dir):
+            for file in files:
+                shutil.copyfile(os.path.join(dir_path, file), os.path.join(code_dir, file))
+                os.chmod(os.path.join(code_dir, file), 0o644)
+        zip_path = os.path.join(tmp_dir, "generated.zip")
+        with open(zip_path, "wb") as zip_out:
+            zip_out.write(zip_data)
+        os.chmod(zip_path, 0o644)
+        # The transformers that read the code run as other users
+        os.chmod(code_dir, 0o755)
+        os.chmod(tmp_dir, 0o755)
+
+        if os.path.exists(final_dir):
+            shutil.rmtree(final_dir)
+        os.rename(tmp_dir, final_dir)
+    except BaseException:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+        raise
+    return final_dir
 
 
 class GeneratedCode(Resource):
@@ -91,6 +142,19 @@ class GeneratedCode(Resource):
 
             with TemporaryDirectory() as tempdir:
                 body = request.get_json()
+                # With a request_id the code goes to the shared volume, and the
+                # response carries only the image, language and command. Without
+                # one, the zip is returned in the response, as before.
+                request_id: Optional[str] = body.get("request_id")
+                root = current_app.config.get('GENERATED_CODE_ROOT')
+                if request_id is not None:
+                    if not root:
+                        raise RuntimeError(
+                            "GENERATED_CODE_ROOT is not set, so the code for request "
+                            f"{request_id} has nowhere to go")
+                    if not REQUEST_ID_PATTERN.match(request_id):
+                        return {'Message': f"Invalid request_id: {request_id!r}"}, 400
+
                 generated_code_result = self.code_generator.generate_code(
                     body["code"], cache_path=tempdir)
 
@@ -101,14 +165,17 @@ class GeneratedCode(Resource):
                                      if generated_code_result.image is not None
                                      else current_app.config['TRANSFORMER_SCIENCE_IMAGE'])
 
+                fields = {'transformer_image': transformer_image,
+                          'language': capabilities['language'],
+                          'command': capabilities['command']}
+                if request_id is not None:
+                    write_generated_code(root, request_id, generated_code_result, zip_data)
+                else:
+                    fields['zip_data'] = zip_data
+
                 # MultipartEncoder library takes multiple types of data fields and merge
                 # them into a multipart mime data type
-                m = MultipartEncoder(
-                    fields={'transformer_image': transformer_image,
-                            'language': capabilities['language'],
-                            'command': capabilities['command'],
-                            'zip_data': zip_data}
-                )
+                m = MultipartEncoder(fields=fields)
 
                 response = Response(
                     response=m.to_string(),

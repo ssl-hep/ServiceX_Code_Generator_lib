@@ -62,6 +62,9 @@ def create_app(test_config=None, provided_translator=None):
             app.config.from_envvar('CODEGEN_CONFIG_FILE')
 
         app.config['TRANSFORMER_SCIENCE_IMAGE'] = os.environ.get('TRANSFORMER_SCIENCE_IMAGE')
+        # Root of the shared volume the generated code is written to, one directory
+        # per request. Unset: the code is returned in the response, as a zip.
+        app.config['GENERATED_CODE_ROOT'] = os.environ.get('GENERATED_CODE_ROOT')
 
     with app.app_context():
         translator = provided_translator

@@ -209,3 +209,111 @@ class TestPostOperation:
 
         assert response.status_code == 500
         assert 'Message' in response.json
+
+
+SELECT_STMT = "(call ResultTTree (call Select (call EventDataset (list 'localds://did_01'))))"
+REQUEST_ID = "0b2ad0c8-4e0e-4b5e-9d0c-6f4d8f3a1e2b"
+
+
+def _volume_app(mocker, code_dir, root):
+    """An app whose translator 'generates' the files in code_dir, writing to root."""
+    mock_ast_translator = mocker.Mock()
+    mock_ast_translator.generate_code = mocker.Mock(
+        return_value=GeneratedFileResult(hash="1234", output_dir=str(code_dir))
+    )
+    config = {
+        'TARGET_BACKEND': 'uproot',
+        'TRANSFORMER_SCIENCE_IMAGE': "foo/bar:latest",
+        'GENERATED_CODE_ROOT': str(root) if root else None,
+    }
+    return create_app(config, provided_translator=mock_ast_translator).test_client()
+
+
+def _parts(response):
+    boundary = response.data[2:34].decode('utf-8')
+    content_type = f"multipart/form-data; boundary={boundary}"
+    return decoder.MultipartDecoder(response.data, content_type).parts
+
+
+def _generated(tmp_path):
+    code_dir = tmp_path / "out"
+    (code_dir / "sub").mkdir(parents=True)
+    (code_dir / "transform_single_file.py").write_text("print('hi')")
+    (code_dir / "sub" / "helper.py").write_text("x = 1")
+    root = tmp_path / "root"
+    root.mkdir()
+    return code_dir, root
+
+
+class TestGeneratedCodeVolume:
+    def test_writes_the_code_for_the_request(self, mocker, tmp_path):
+        code_dir, root = _generated(tmp_path)
+        client = _volume_app(mocker, code_dir, root)
+
+        response = client.post("/servicex/generated-code",
+                               json={"code": SELECT_STMT, "request_id": REQUEST_ID})
+
+        assert response.status_code == 200
+        parts = _parts(response)
+        # No zip in the response: image, language and command only
+        assert len(parts) == 3
+        assert parts[0].text == "foo/bar:latest"
+
+        request_dir = root / REQUEST_ID
+        # Flat, as in the zip and the ConfigMap before it
+        assert sorted(p.name for p in (request_dir / "generated").iterdir()) == \
+            ["helper.py", "transform_single_file.py"]
+        assert (request_dir / "generated" / "helper.py").read_text() == "x = 1"
+        assert (request_dir / "generated" / "helper.py").stat().st_mode & 0o777 == 0o644
+        assert (request_dir / "generated").stat().st_mode & 0o777 == 0o755
+        check_zip_file((request_dir / "generated.zip").read_bytes(), 2)
+        # Nothing half-written is left behind
+        assert [p.name for p in root.iterdir()] == [REQUEST_ID]
+
+    def test_a_repost_replaces_the_code(self, mocker, tmp_path):
+        code_dir, root = _generated(tmp_path)
+        stale = root / REQUEST_ID / "generated"
+        stale.mkdir(parents=True)
+        (stale / "stale.py").write_text("old")
+        client = _volume_app(mocker, code_dir, root)
+
+        response = client.post("/servicex/generated-code",
+                               json={"code": SELECT_STMT, "request_id": REQUEST_ID})
+
+        assert response.status_code == 200
+        assert not (stale / "stale.py").exists()
+        assert (stale / "transform_single_file.py").exists()
+
+    def test_a_request_id_that_leaves_the_root_is_refused(self, mocker, tmp_path):
+        code_dir, root = _generated(tmp_path)
+        client = _volume_app(mocker, code_dir, root)
+
+        response = client.post("/servicex/generated-code",
+                               json={"code": SELECT_STMT, "request_id": "../escape"})
+
+        assert response.status_code == 400
+        assert "Invalid request_id" in response.json['Message']
+        assert list(root.iterdir()) == []
+        assert not (tmp_path / "escape").exists()
+
+    def test_a_request_id_without_a_root_is_an_error(self, mocker, tmp_path):
+        code_dir, _ = _generated(tmp_path)
+        client = _volume_app(mocker, code_dir, None)
+
+        response = client.post("/servicex/generated-code",
+                               json={"code": SELECT_STMT, "request_id": REQUEST_ID})
+
+        assert response.status_code == 500
+        assert "GENERATED_CODE_ROOT" in response.json['Message']
+
+    def test_without_a_request_id_the_zip_is_returned(self, mocker, tmp_path):
+        code_dir, root = _generated(tmp_path)
+        client = _volume_app(mocker, code_dir, root)
+
+        response = client.post("/servicex/generated-code", json={"code": SELECT_STMT})
+
+        assert response.status_code == 200
+        parts = _parts(response)
+        assert len(parts) == 4
+        check_zip_file(parts[3].content, 2)
+        assert list(root.iterdir()) == []
